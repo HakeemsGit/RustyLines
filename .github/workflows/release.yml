@@ -1,12 +1,13 @@
 name: Release
 
-# Pushing a tag such as v0.2.0 builds RustyLines on each platform's own
-# machine and publishes a GitHub release with the downloads and checksums.
+# Pushing a version tag such as v0.2.0 builds RustyLines on each platform's
+# own machine and publishes a GitHub release with the downloads and
+# checksums. The tag must match the version in Cargo.toml.
 # A pull request that changes the build runs the same builds without
 # publishing anything, so a broken release is caught before the tag.
 on:
   push:
-    tags: ['v*']
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   pull_request:
     paths:
       - .github/workflows/release.yml
@@ -58,7 +59,12 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          "target/$TARGET/release/rustylines" --version
+          built=$("target/$TARGET/release/rustylines" --version)
+          echo "$built"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$built" != "rustylines ${VERSION#v}" ]; then
+            echo "::error::The tag is $VERSION but the program says '$built'. Set the version in Cargo.toml first."
+            exit 1
+          fi
           name="rustylines-${VERSION}-${TARGET}"
           mkdir "$name"
           cp "target/$TARGET/release/rustylines" README.md LICENSE "$name/"
@@ -67,7 +73,12 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          & "target/$env:TARGET/release/rustylines.exe" --version
+          $built = & "target/$env:TARGET/release/rustylines.exe" --version
+          Write-Output $built
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $built -ne "rustylines $($env:VERSION.Substring(1))") {
+            Write-Output "::error::The tag is $env:VERSION but the program says '$built'. Set the version in Cargo.toml first."
+            exit 1
+          }
           $name = "rustylines-$env:VERSION-$env:TARGET"
           New-Item -ItemType Directory $name | Out-Null
           Copy-Item "target/$env:TARGET/release/rustylines.exe", README.md, LICENSE $name

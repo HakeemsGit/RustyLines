@@ -16,8 +16,9 @@ use crate::themes::Theme;
 
 /// Count the lines of code in a folder, by language and by contributor.
 ///
-/// Files your .gitignore lists, and hidden files, are skipped. Contributors
-/// come from git blame, so they appear only inside a git repository.
+/// Inside a git repository, git decides which files count, and each line is
+/// credited to whoever last changed it (git blame). Outside one, hidden files
+/// and files a .gitignore lists are skipped, and there are no contributors.
 #[derive(Debug, Parser)]
 #[command(version)]
 struct Cli {

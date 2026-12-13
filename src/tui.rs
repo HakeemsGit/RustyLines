@@ -3,6 +3,7 @@
 use std::io;
 
 use ratatui::crossterm::event::{self, KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::terminal;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -19,9 +20,14 @@ const MIN_HEIGHT: u16 = 24;
 /// Shows `stats` until the user quits, then puts the terminal back as it was.
 pub fn run(stats: Stats, theme: Theme) -> io::Result<()> {
     let mut app = App::new(stats, theme.palette());
-    // Starting can fail after raw mode is on (entering the alternate screen),
-    // so put the terminal back before reporting the error.
-    let mut terminal = ratatui::try_init().inspect_err(|_| ratatui::restore())?;
+    // Starting can fail after raw mode is on (entering the alternate screen);
+    // then put the terminal back before reporting the error. If raw mode
+    // cannot be read, restoring is the safe side.
+    let mut terminal = ratatui::try_init().inspect_err(|_| {
+        if terminal::is_raw_mode_enabled().unwrap_or(true) {
+            ratatui::restore();
+        }
+    })?;
     let result = app.run(&mut terminal);
     let restored = ratatui::try_restore();
     result.and(restored)

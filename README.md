@@ -56,6 +56,9 @@ The view needs a terminal at least 80 columns wide and 24 rows tall.
   counted.
 - Submodules are separate repositories and are not counted; run RustyLines
   inside one to count it.
+- Files stored through an external filter, such as Git LFS, are credited to
+  "No line history (filter=lfs)": git keeps only what the filter stores (for
+  LFS, a short pointer), so it has no line-by-line history of the file on disk.
 - Blaming every file takes a while on very large repositories.
 
 ## License
