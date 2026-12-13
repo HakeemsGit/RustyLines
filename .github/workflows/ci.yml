@@ -23,7 +23,8 @@ jobs:
       - run: rustup component add clippy rustfmt
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      # --show-output prints what the screen tests drew, for reading in the log.
+      - run: cargo test --locked -- --show-output
 
   msrv:
     name: Builds on Rust 1.88 (the stated minimum)

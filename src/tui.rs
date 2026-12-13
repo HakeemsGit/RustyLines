@@ -6,7 +6,7 @@ use ratatui::crossterm::event::{self, KeyCode};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Cell, HighlightSpacing, Paragraph, Row, Table, TableState};
+use ratatui::widgets::{Block, Cell, HighlightSpacing, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::scan::{Stats, Tally};
@@ -192,17 +192,20 @@ impl App {
                 Style::default()
                     .bg(self.palette.selected_bg)
                     .add_modifier(Modifier::BOLD),
-                ">> ",
+                "> ",
             )
         } else {
-            (Style::default(), "   ")
+            (Style::default(), "  ")
         };
+        // Counts get fixed widths (up to 99,999,999 lines and 99,999 files);
+        // names get the rest: 17 characters in an 80-column terminal, enough
+        // for "Not committed yet".
         Table::new(
             rows,
             [
-                Constraint::Percentage(50),
-                Constraint::Percentage(25),
-                Constraint::Percentage(25),
+                Constraint::Fill(1),
+                Constraint::Length(10),
+                Constraint::Length(6),
             ],
         )
         .header(header)
@@ -218,6 +221,7 @@ impl App {
         Paragraph::new("Not inside a git repository, so there are no contributors to show.")
             .style(Style::default().fg(self.palette.text))
             .alignment(Alignment::Center)
+            .wrap(Wrap { trim: true })
             .block(self.block("Contributors"))
     }
 
@@ -262,6 +266,7 @@ impl App {
         let body = body.unwrap_or_else(|| "Nothing selected.".to_string());
         let paragraph = Paragraph::new(body)
             .style(Style::default().fg(self.palette.text))
+            .wrap(Wrap { trim: true })
             .block(self.block(title));
         frame.render_widget(paragraph, area);
     }
@@ -310,12 +315,127 @@ fn thousands(n: usize) -> String {
 mod tests {
     use std::collections::HashMap;
 
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
     use super::{App, Focus, Step, thousands};
     use crate::scan::{Stats, Tally};
     use crate::themes::Theme;
 
     fn tally(lines: usize) -> Tally {
         Tally { lines, files: 1 }
+    }
+
+    /// Draws the app on an in-memory terminal and returns the screen's text,
+    /// one string per row. The screen is printed too, so CI logs show it.
+    fn screen(app: &mut App, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        let rows: Vec<String> = terminal
+            .backend()
+            .buffer()
+            .content
+            .chunks(usize::from(width))
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        println!("{}", rows.join("\n"));
+        rows
+    }
+
+    fn shows(rows: &[String], text: &str) -> bool {
+        rows.iter().any(|row| row.contains(text))
+    }
+
+    #[test]
+    fn the_main_screen_shows_both_tables_and_the_keys() {
+        let stats = Stats {
+            languages: HashMap::from([
+                (
+                    "Rust",
+                    Tally {
+                        lines: 12_345,
+                        files: 7,
+                    },
+                ),
+                ("TOML", tally(20)),
+            ]),
+            contributors: Some(HashMap::from([
+                (
+                    "Ada Lovelace".to_string(),
+                    Tally {
+                        lines: 10_000,
+                        files: 6,
+                    },
+                ),
+                ("Not committed yet".to_string(), tally(2_365)),
+            ])),
+        };
+        let mut app = App::new(stats, Theme::Zinc.palette());
+        let rows = screen(&mut app, 80, 24);
+
+        for text in [
+            "RustyLines - Where Every Line Counts",
+            "File Info",
+            "Contributors",
+            "Languages",
+            "Developers",
+            "> Rust",
+            "12,345",
+            "TOML",
+            "Ada Lovelace",
+            "10,000",
+            "Not committed yet",
+            "Up/Down move",
+            "Tab switch table",
+            "v details",
+            "q quit",
+        ] {
+            assert!(shows(&rows, text), "the screen should show {text:?}");
+        }
+        assert!(
+            !shows(&rows, "> Ada"),
+            "only the focused table marks its row"
+        );
+    }
+
+    #[test]
+    fn outside_a_repository_the_screen_says_so() {
+        let stats = Stats {
+            languages: HashMap::from([("Go", tally(3))]),
+            contributors: None,
+        };
+        let mut app = App::new(stats, Theme::Rust.palette());
+        let rows = screen(&mut app, 100, 30);
+
+        assert!(shows(&rows, "Not inside a git repository"));
+        assert!(
+            !shows(&rows, "Tab switch table"),
+            "no second table to switch to"
+        );
+    }
+
+    #[test]
+    fn details_and_a_small_terminal_have_their_own_screens() {
+        let stats = Stats {
+            languages: HashMap::from([(
+                "Rust",
+                Tally {
+                    lines: 1_500,
+                    files: 3,
+                },
+            )]),
+            contributors: None,
+        };
+        let mut app = App::new(stats, Theme::Zinc.palette());
+        app.showing_details = true;
+        let rows = screen(&mut app, 80, 24);
+        assert!(shows(&rows, "Language Details"));
+        assert!(shows(&rows, "Language: Rust"));
+        assert!(shows(&rows, "Total lines: 1,500"));
+        assert!(shows(&rows, "Files: 3"));
+
+        let rows = screen(&mut app, 60, 20);
+        assert!(shows(&rows, "at least 80x24"));
     }
 
     #[test]
