@@ -1,14 +1,25 @@
 [package]
 name = "rustylines"
-version = "0.1.0"
-edition = "2021" 
-authors = ["HakeemsGit https://github.com/HakeemsGit"]
-build = "build.rs"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Count the lines of code in a folder, by language and by contributor, in an interactive terminal view."
+authors = ["HakeemsGit"]
+license = "MIT"
+repository = "https://github.com/HakeemsGit/RustyLines"
+readme = "README.md"
+keywords = ["cli", "tui", "git", "loc", "statistics"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
-lazy_static = "1.4.0"
-clap = "3.2"
-crossterm = "0.25"
-tui = "0.19"
-git2 = "0.18"
-thiserror = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+# Local repositories only: no https or ssh, so no OpenSSL. libgit2 is built in
+# so the released programs do not need it installed.
+git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
+ignore = "0.4.35"
+ratatui = "0.30.2"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1

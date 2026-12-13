@@ -1,53 +1,117 @@
 name: Release
 
+# Pushing a version tag such as v0.2.0 builds RustyLines on each platform's
+# own machine and publishes a GitHub release with the downloads and
+# checksums. The tag must match the version in Cargo.toml.
+# A pull request that changes the build runs the same builds without
+# publishing anything, so a broken release is caught before the tag.
 on:
-  release:
-    types: [created]
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - Cargo.toml
+      - Cargo.lock
+
+permissions:
+  contents: read
+
+env:
+  VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'check' }}
 
 jobs:
   build:
-    runs-on: ubuntu-latest
-    
+    name: Build ${{ matrix.target }}
     strategy:
+      fail-fast: false
       matrix:
-        target: [
-          x86_64-unknown-linux-gnu,
-          x86_64-apple-darwin,
-          x86_64-pc-windows-gnu
-        ]
-
+        # Linux builds are static (musl), so one file runs on any
+        # distribution, old or new. Every build runs on a machine of its own
+        # kind, so each one is run once before it is packaged. Arm Linux and
+        # Intel macOS have no -latest label, so those two name a version.
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-26.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-26-intel
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v3
-
-      - name: Set up Rust
-        uses: actions-rs/toolchain@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          toolchain: stable
-          target: ${{ matrix.target }}
-          override: true
-
-      - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
-
-      - name: Upload Artifact
-        uses: actions/upload-artifact@v3
+          persist-credentials: false
+      - name: Install the musl C compiler (libgit2 is C)
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends musl-tools
+      - run: rustup target add "$TARGET"
+        shell: bash
+      - run: cargo build --release --locked --target "$TARGET"
+        shell: bash
+      - name: Package
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          built=$("target/$TARGET/release/rustylines" --version)
+          echo "$built"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$built" != "rustylines ${VERSION#v}" ]; then
+            echo "::error::The tag is $VERSION but the program says '$built'. Set the version in Cargo.toml first."
+            exit 1
+          fi
+          name="rustylines-${VERSION}-${TARGET}"
+          mkdir "$name"
+          cp "target/$TARGET/release/rustylines" README.md LICENSE "$name/"
+          tar -czf "$name.tar.gz" "$name"
+      - name: Package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $built = & "target/$env:TARGET/release/rustylines.exe" --version
+          Write-Output $built
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $built -ne "rustylines $($env:VERSION.Substring(1))") {
+            Write-Output "::error::The tag is $env:VERSION but the program says '$built'. Set the version in Cargo.toml first."
+            exit 1
+          }
+          $name = "rustylines-$env:VERSION-$env:TARGET"
+          New-Item -ItemType Directory $name | Out-Null
+          Copy-Item "target/$env:TARGET/release/rustylines.exe", README.md, LICENSE $name
+          Compress-Archive -Path $name -DestinationPath "$name.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rustylines-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/rustylines${{ github.event.release.tag_name == 'windows' && '.exe' || '' }}
+          name: ${{ matrix.target }}
+          path: |
+            rustylines-*.tar.gz
+            rustylines-*.zip
+          if-no-files-found: error
 
   release:
+    name: Publish the release
+    if: github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - name: Download Artifacts
-        uses: actions/download-artifact@v3
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: ./binaries
-
-      - name: Create Release Assets
-        uses: softprops/action-gh-release@v1
-        with:
-          files: ./binaries/*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum -- * > SHA256SUMS
+      - name: Create the release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$VERSION" dist/*
+          --repo "$GITHUB_REPOSITORY"
+          --title "RustyLines $VERSION"
+          --generate-notes
+          --verify-tag

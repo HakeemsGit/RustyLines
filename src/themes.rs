@@ -1,36 +1,45 @@
-use tui::style::{Color, Style, Modifier};
+//! Color themes for the terminal view.
 
-#[derive(Clone, Copy)]
+use clap::ValueEnum;
+use ratatui::style::Color;
+
+/// A color theme, chosen with `--theme`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Theme {
-    Rust,
+    /// Silver and gray.
     Zinc,
+    /// Rust orange.
+    Rust,
+}
+
+/// The colors one theme uses.
+#[derive(Debug, Clone, Copy)]
+pub struct Palette {
+    pub title: Color,
+    pub border: Color,
+    pub text: Color,
+    pub selected_bg: Color,
+    pub warning: Color,
 }
 
 impl Theme {
-    pub fn style(&self) -> ThemeStyle {
+    /// The colors for this theme.
+    pub fn palette(self) -> Palette {
         match self {
-            Theme::Rust => ThemeStyle {
-                title_color: Color::Rgb(183, 65, 14),
-                border_color: Color::Rgb(139, 69, 19),
-                text_color: Color::Rgb(255, 160, 122),
-                error_color: Color::Red,
-                selected_bg_color: Color::Rgb(205, 92, 92),
+            Theme::Zinc => Palette {
+                title: Color::Rgb(192, 192, 192),
+                border: Color::Rgb(50, 50, 50),
+                text: Color::Rgb(220, 220, 220),
+                selected_bg: Color::Rgb(100, 100, 100),
+                warning: Color::Red,
             },
-            Theme::Zinc => ThemeStyle {
-                title_color: Color::Rgb(192, 192, 192), // Silver
-                border_color: Color::Rgb(50, 50, 50),     // Dark Gray
-                text_color: Color::Rgb(220, 220, 220),   // Light Gray
-                error_color: Color::Red,
-                selected_bg_color: Color::Rgb(100, 100, 100), // Darker Gray
+            Theme::Rust => Palette {
+                title: Color::Rgb(183, 65, 14),
+                border: Color::Rgb(139, 69, 19),
+                text: Color::Rgb(255, 160, 122),
+                selected_bg: Color::Rgb(205, 92, 92),
+                warning: Color::Red,
             },
         }
     }
-}
-
-pub struct ThemeStyle {
-    pub title_color: Color,
-    pub border_color: Color,
-    pub text_color: Color,
-    pub error_color: Color,
-    pub selected_bg_color: Color,
 }
