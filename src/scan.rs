@@ -1,13 +1,14 @@
-//! Walks a folder and counts its lines by language and by contributor.
+//! Counts a folder's lines by language and by contributor.
 
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs;
+use std::hash::Hash;
 use std::path::Path;
 
 use ignore::WalkBuilder;
 
-use crate::git::Blamer;
+use crate::git::GitFolder;
 use crate::languages::language_for_extension;
 
 /// Lines and files counted for one language or one contributor.
@@ -28,53 +29,76 @@ pub struct Stats {
 
 /// Counts every file under `folder` whose language RustyLines knows.
 ///
-/// Hidden files and files that a `.gitignore` lists are skipped, the same way
-/// ripgrep skips them, even when the folder is not a git repository. Lines are
-/// counted from the bytes on disk, so files that are not UTF-8 are counted too.
+/// Inside a git repository, git decides which files count (see
+/// [`GitFolder::files`]) and every line is credited to whoever last changed
+/// it. Outside one, hidden files and files a `.gitignore` lists are skipped,
+/// the way ripgrep skips them. Lines are counted from the bytes on disk, so
+/// files that are not UTF-8 are counted too.
 pub fn scan(folder: &Path) -> Result<Stats, Box<dyn Error>> {
     if !folder.is_dir() {
         return Err(format!("'{}' is not a folder", folder.display()).into());
     }
+    match GitFolder::open(folder)? {
+        Some(git) => scan_repository(&git),
+        None => scan_folder(folder),
+    }
+}
 
-    let blamer = Blamer::open(folder)?;
-    let mut stats = Stats {
-        languages: HashMap::new(),
-        contributors: blamer.as_ref().map(|_| HashMap::new()),
-    };
+fn scan_repository(git: &GitFolder) -> Result<Stats, Box<dyn Error>> {
+    let mut languages = HashMap::new();
+    let mut contributors = HashMap::new();
+    for file in git.files()? {
+        let Some(language) = language_of(&file.on_disk) else {
+            continue;
+        };
+        let contents = read(&file.on_disk)?;
+        add(&mut languages, language, count_lines(&contents));
+        let by_author = git
+            .blame(&file, &contents)
+            .map_err(|err| format!("{}: {err}", file.on_disk.display()))?;
+        for (author, lines) in by_author {
+            add(&mut contributors, author, lines);
+        }
+    }
+    Ok(Stats {
+        languages,
+        contributors: Some(contributors),
+    })
+}
 
+fn scan_folder(folder: &Path) -> Result<Stats, Box<dyn Error>> {
+    let mut languages = HashMap::new();
     for entry in WalkBuilder::new(folder).require_git(false).build() {
         let entry = entry?;
         if !entry.file_type().is_some_and(|kind| kind.is_file()) {
             continue;
         }
-        let path = entry.path();
-        let Some(language) = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .and_then(language_for_extension)
-        else {
+        let Some(language) = language_of(entry.path()) else {
             continue;
         };
-
-        let contents = fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
-        let tally = stats.languages.entry(language).or_default();
-        tally.lines += count_lines(&contents);
-        tally.files += 1;
-
-        if let (Some(blamer), Some(contributors)) = (&blamer, &mut stats.contributors) {
-            let relative = path.strip_prefix(folder)?;
-            let by_author = blamer
-                .blame(relative, &contents)
-                .map_err(|err| format!("{}: {err}", path.display()))?;
-            for (author, lines) in by_author {
-                let tally = contributors.entry(author).or_default();
-                tally.lines += lines;
-                tally.files += 1;
-            }
-        }
+        add(&mut languages, language, count_lines(&read(entry.path())?));
     }
+    Ok(Stats {
+        languages,
+        contributors: None,
+    })
+}
 
-    Ok(stats)
+fn language_of(path: &Path) -> Option<&'static str> {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .and_then(language_for_extension)
+}
+
+fn read(path: &Path) -> Result<Vec<u8>, Box<dyn Error>> {
+    fs::read(path).map_err(|err| format!("{}: {err}", path.display()).into())
+}
+
+/// Adds one file's lines to a language's or a contributor's tally.
+fn add<K: Eq + Hash>(tallies: &mut HashMap<K, Tally>, key: K, lines: usize) {
+    let tally = tallies.entry(key).or_default();
+    tally.lines += lines;
+    tally.files += 1;
 }
 
 /// Counts lines the way git and `str::lines` do: a last line without a

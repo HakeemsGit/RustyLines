@@ -1,44 +1,60 @@
-//! Who last changed each line, from git blame.
+//! Which files belong to a git repository, and who last changed each line.
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
-use std::path::{Component, Path};
+use std::ffi::OsString;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
-use git2::{DiffLineType, DiffOptions, ErrorCode, Oid, Repository};
+use git2::{DiffLineType, DiffOptions, ErrorCode, FileMode, Oid, Repository, StatusOptions};
 
 use crate::scan::count_lines;
 
 /// The name RustyLines shows for lines that are not in any commit yet.
 pub const NOT_COMMITTED: &str = "Not committed yet";
 
-/// Answers "who last changed these lines" for files in one git repository.
-pub struct Blamer {
+/// A folder inside a git repository's working folder.
+pub struct GitFolder {
     repo: Repository,
-    /// The scanned folder's place inside the repository, with `/` separators.
-    folder_in_repo: String,
+    /// The repository's working folder.
+    workdir: PathBuf,
+    /// The scanned folder's place inside the repository, with `/` separators;
+    /// empty at the top of the repository.
+    folder_in_repo: PathBuf,
     /// The tree of the current commit, or `None` before the first commit.
     head_tree: Option<Oid>,
 }
 
-impl Blamer {
-    /// Opens the git repository that contains `folder`.
+/// One file of the repository.
+pub struct GitFile {
+    /// The path git knows the file by, with `/` separators.
+    pub in_repo: PathBuf,
+    /// Where the file is on disk.
+    pub on_disk: PathBuf,
+}
+
+impl GitFolder {
+    /// Opens the git repository whose working folder contains `folder`.
     ///
-    /// Returns `Ok(None)` when `folder` is not inside a git repository with a
-    /// working folder.
+    /// Returns `Ok(None)` when `folder` is not inside a repository's working
+    /// folder: no repository at all, a bare one, or one whose working folder
+    /// is somewhere else (a separate git directory, or a symlink that leads
+    /// out of the repository).
     pub fn open(folder: &Path) -> Result<Option<Self>, Box<dyn Error>> {
         let repo = match Repository::discover(folder) {
             Ok(repo) => repo,
             Err(err) if err.code() == ErrorCode::NotFound => return Ok(None),
             Err(err) => return Err(err.into()),
         };
-        let Some(workdir) = repo.workdir() else {
+        let Some(workdir) = repo.workdir().map(Path::to_path_buf) else {
             return Ok(None);
         };
-        let folder_in_repo = repo_path(
-            folder
-                .canonicalize()?
-                .strip_prefix(workdir.canonicalize()?)?,
-        )?;
+        let folder = folder.canonicalize()?;
+        let Ok(inside) = folder.strip_prefix(workdir.canonicalize()?) else {
+            return Ok(None);
+        };
+        let folder_in_repo = git_path(inside);
         let head_tree = match repo.head() {
             Ok(head) => Some(head.peel_to_tree()?.id()),
             Err(err) if err.code() == ErrorCode::UnbornBranch => None,
@@ -46,27 +62,60 @@ impl Blamer {
         };
         Ok(Some(Self {
             repo,
+            workdir,
             folder_in_repo,
             head_tree,
         }))
     }
 
+    /// The files under the folder that belong to the repository, as git
+    /// counts them: every tracked file, even one a `.gitignore` matches, and
+    /// every new file git does not ignore. Submodules are other repositories
+    /// and are left out, and so are symlinks and tracked files that have been
+    /// deleted from the working folder.
+    pub fn files(&self) -> Result<Vec<GitFile>, Box<dyn Error>> {
+        let mut options = StatusOptions::new();
+        options
+            .include_unmodified(true)
+            .include_untracked(true)
+            .recurse_untracked_dirs(true)
+            .include_ignored(false)
+            .exclude_submodules(true);
+        if !self.folder_in_repo.as_os_str().is_empty() {
+            options
+                .pathspec(self.folder_in_repo.as_path())
+                .disable_pathspec_match(true);
+        }
+
+        let mut files = Vec::new();
+        for entry in self.repo.statuses(Some(&mut options))?.iter() {
+            let in_repo = path_from_git(entry.path_bytes())?;
+            let on_disk = self.workdir.join(&in_repo);
+            match fs::symlink_metadata(&on_disk) {
+                Ok(metadata) if metadata.is_file() => files.push(GitFile { in_repo, on_disk }),
+                // A symlink, or a nested repository, which git lists as one
+                // untracked folder.
+                Ok(_) => {}
+                // Tracked, but deleted from the working folder (or a folder
+                // on the way to it has been replaced by a file).
+                Err(err)
+                    if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+                Err(err) => return Err(format!("{}: {err}", on_disk.display()).into()),
+            }
+        }
+        Ok(files)
+    }
+
     /// Counts the lines of one file by who last changed them.
     ///
-    /// `relative` is the file's path inside the scanned folder and `contents`
-    /// its bytes on disk now, so lines changed since the last commit, and
-    /// files never committed, count as [`NOT_COMMITTED`].
+    /// `contents` is the file's bytes on disk now, so lines changed since the
+    /// last commit, and files never committed, count as [`NOT_COMMITTED`].
     pub fn blame(
         &self,
-        relative: &Path,
+        file: &GitFile,
         contents: &[u8],
     ) -> Result<HashMap<String, usize>, Box<dyn Error>> {
-        let path = match (self.folder_in_repo.as_str(), repo_path(relative)?) {
-            ("", file) => file,
-            (folder, file) => format!("{folder}/{file}"),
-        };
-        let path = Path::new(&path);
-
+        let path = file.in_repo.as_path();
         let mut by_author = HashMap::new();
         if !self.is_committed(path)? {
             let lines = count_lines(contents);
@@ -145,13 +194,16 @@ impl Blamer {
         Ok(Changes { added, deleted })
     }
 
-    /// Whether the file at this repository path is in the current commit.
+    /// Whether the current commit has a regular file at this path. A file
+    /// that has replaced a committed folder, symlink or submodule is new.
     fn is_committed(&self, path: &Path) -> Result<bool, git2::Error> {
         let Some(tree) = self.head_tree else {
             return Ok(false);
         };
         match self.repo.find_tree(tree)?.get_path(path) {
-            Ok(_) => Ok(true),
+            Ok(entry) => Ok([FileMode::Blob, FileMode::BlobExecutable]
+                .map(i32::from)
+                .contains(&entry.filemode())),
             Err(err) if err.code() == ErrorCode::NotFound => Ok(false),
             Err(err) => Err(err),
         }
@@ -166,25 +218,38 @@ struct Changes {
     deleted: HashSet<usize>,
 }
 
-/// Writes a relative path the way git stores it: `/` between parts, on every
+/// Writes a relative path the way git does: `/` between parts, on every
 /// operating system.
-fn repo_path(path: &Path) -> Result<String, Box<dyn Error>> {
-    let mut parts = Vec::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(part) => parts.push(
-                part.to_str()
-                    .ok_or_else(|| format!("'{}' is not valid UTF-8", path.display()))?,
-            ),
-            Component::CurDir => {}
-            _ => {
-                return Err(
-                    format!("'{}' is not a path inside the repository", path.display()).into(),
-                );
-            }
+fn git_path(relative: &Path) -> PathBuf {
+    let mut joined = OsString::new();
+    for part in relative.components() {
+        if !joined.is_empty() {
+            joined.push("/");
         }
+        joined.push(part.as_os_str());
     }
-    Ok(parts.join("/"))
+    PathBuf::from(joined)
+}
+
+/// A path as git stores it, which is bytes, as a path on this system.
+#[cfg(unix)]
+fn path_from_git(bytes: &[u8]) -> Result<PathBuf, Box<dyn Error>> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+}
+
+/// A path as git stores it, which is bytes, as a path on this system. Git for
+/// Windows stores paths as UTF-8.
+#[cfg(not(unix))]
+fn path_from_git(bytes: &[u8]) -> Result<PathBuf, Box<dyn Error>> {
+    match std::str::from_utf8(bytes) {
+        Ok(path) => Ok(PathBuf::from(path)),
+        Err(_) => Err(format!(
+            "git lists '{}', which is not a UTF-8 path",
+            String::from_utf8_lossy(bytes)
+        )
+        .into()),
+    }
 }
 
 #[cfg(test)]
@@ -192,9 +257,9 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use git2::{Repository, Signature};
+    use git2::{Repository, RepositoryInitOptions, Signature};
 
-    use super::{Blamer, NOT_COMMITTED, repo_path};
+    use super::{NOT_COMMITTED, git_path};
     use crate::scan::{Tally, scan};
 
     fn temp_folder(name: &str) -> PathBuf {
@@ -212,6 +277,12 @@ mod tests {
             .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
             .unwrap();
         index.write().unwrap();
+        commit_index(repo, author, message);
+    }
+
+    /// Commits the index as it stands as `author`.
+    fn commit_index(repo: &Repository, author: &str, message: &str) {
+        let mut index = repo.index().unwrap();
         let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
         let signature = Signature::now(author, "author@example.com").unwrap();
         let parent = repo.head().ok().map(|head| head.peel_to_commit().unwrap());
@@ -227,18 +298,17 @@ mod tests {
         .unwrap();
     }
 
+    fn total_lines(tallies: impl IntoIterator<Item = Tally>) -> usize {
+        tallies.into_iter().map(|tally| tally.lines).sum()
+    }
+
     #[test]
-    fn repo_paths_use_forward_slashes() {
+    fn git_paths_use_forward_slashes() {
         assert_eq!(
-            repo_path(Path::new("src").join("main.rs").as_path()).unwrap(),
-            "src/main.rs"
+            git_path(&Path::new("src").join("main.rs")),
+            PathBuf::from("src/main.rs")
         );
-        assert_eq!(
-            repo_path(Path::new("./src/main.rs")).unwrap(),
-            "src/main.rs"
-        );
-        assert_eq!(repo_path(Path::new("")).unwrap(), "");
-        assert!(repo_path(Path::new("../outside.rs")).is_err());
+        assert_eq!(git_path(Path::new("")), PathBuf::new());
     }
 
     #[test]
@@ -271,25 +341,121 @@ mod tests {
             contributors.get(NOT_COMMITTED),
             Some(&Tally { lines: 4, files: 2 })
         );
-        let blamed: usize = contributors.values().map(|tally| tally.lines).sum();
-        let counted: usize = stats.languages.values().map(|tally| tally.lines).sum();
-        assert_eq!(blamed, counted, "every counted line has an author");
+        assert_eq!(
+            total_lines(contributors.into_values()),
+            total_lines(stats.languages.into_values()),
+            "every counted line has an author"
+        );
 
         fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
-    fn a_subfolder_of_a_repository_is_blamed_at_its_own_path() {
+    fn a_subfolder_counts_only_its_own_files_at_their_own_paths() {
         let folder = temp_folder("subfolder");
         let repo = Repository::init(&folder).unwrap();
         fs::create_dir_all(folder.join("app/src")).unwrap();
         fs::write(folder.join("app/src/main.rs"), "fn main() {}\n").unwrap();
+        fs::create_dir_all(folder.join("tools")).unwrap();
+        fs::write(folder.join("tools/build.rs"), "fn main() {}\n").unwrap();
         commit_all(&repo, "Ada", "first");
 
         let stats = scan(&folder.join("app")).unwrap();
+        assert_eq!(
+            stats.languages.get("Rust"),
+            Some(&Tally { lines: 1, files: 1 })
+        );
         let contributors = stats.contributors.expect("inside a git repository");
         assert_eq!(contributors.get("Ada"), Some(&Tally { lines: 1, files: 1 }));
         assert_eq!(contributors.get(NOT_COMMITTED), None);
+
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn git_decides_which_files_count() {
+        let folder = temp_folder("which-files");
+        let repo = Repository::init(&folder).unwrap();
+        fs::write(folder.join(".gitignore"), "build/\n").unwrap();
+        fs::create_dir_all(folder.join(".config")).unwrap();
+        fs::write(folder.join(".config/settings.py"), "a = 1\n").unwrap();
+        fs::write(folder.join("gone.py"), "b = 2\n").unwrap();
+        commit_all(&repo, "Ada", "first");
+        // Tracked although .gitignore matches it, as `git add -f` does.
+        fs::create_dir_all(folder.join("build")).unwrap();
+        fs::write(folder.join("build/generated.js"), "x\ny\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("build/generated.js")).unwrap();
+        index.write().unwrap();
+        commit_index(&repo, "Grace", "second");
+
+        // Ignored and untracked; tracked and deleted; new and not ignored.
+        fs::write(folder.join("build/bundle.js"), "1\n2\n3\n").unwrap();
+        fs::remove_file(folder.join("gone.py")).unwrap();
+        fs::write(folder.join("new.py"), "c = 3\n").unwrap();
+
+        let stats = scan(&folder).unwrap();
+        assert_eq!(
+            stats.languages.get("JavaScript"),
+            Some(&Tally { lines: 2, files: 1 }),
+            "the tracked file counts, the ignored one does not"
+        );
+        assert_eq!(
+            stats.languages.get("Python"),
+            Some(&Tally { lines: 2, files: 2 }),
+            "the hidden tracked file and the new file count, the deleted one does not"
+        );
+        let contributors = stats.contributors.expect("inside a git repository");
+        assert_eq!(contributors.get("Ada"), Some(&Tally { lines: 1, files: 1 }));
+        assert_eq!(
+            contributors.get("Grace"),
+            Some(&Tally { lines: 2, files: 1 })
+        );
+        assert_eq!(
+            contributors.get(NOT_COMMITTED),
+            Some(&Tally { lines: 1, files: 1 })
+        );
+
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_replaced_a_committed_folder_is_new() {
+        let folder = temp_folder("replaced");
+        let repo = Repository::init(&folder).unwrap();
+        fs::create_dir_all(folder.join("gen.rs")).unwrap();
+        fs::write(folder.join("gen.rs/inner.rs"), "fn a() {}\n").unwrap();
+        commit_all(&repo, "Ada", "first");
+
+        fs::remove_dir_all(folder.join("gen.rs")).unwrap();
+        fs::write(folder.join("gen.rs"), "fn b() {}\nfn c() {}\n").unwrap();
+
+        let stats = scan(&folder).unwrap();
+        let contributors = stats.contributors.expect("inside a git repository");
+        assert_eq!(contributors.get("Ada"), None);
+        assert_eq!(
+            contributors.get(NOT_COMMITTED),
+            Some(&Tally { lines: 2, files: 1 })
+        );
+
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_file_removed_from_the_index_but_kept_on_disk_keeps_its_author() {
+        let folder = temp_folder("rm-cached");
+        let repo = Repository::init(&folder).unwrap();
+        fs::write(folder.join("keep.go"), "package a\nfunc A() {}\n").unwrap();
+        commit_all(&repo, "Ada", "first");
+
+        // `git rm --cached keep.go`: out of the index, still on disk.
+        let mut index = repo.index().unwrap();
+        index.remove_path(Path::new("keep.go")).unwrap();
+        index.write().unwrap();
+
+        let stats = scan(&folder).unwrap();
+        let contributors = stats.contributors.expect("inside a git repository");
+        assert_eq!(contributors.get("Ada"), Some(&Tally { lines: 2, files: 1 }));
 
         fs::remove_dir_all(&folder).unwrap();
     }
@@ -344,17 +510,87 @@ mod tests {
     }
 
     #[test]
+    fn a_file_with_a_nul_byte_is_still_blamed_line_by_line() {
+        let folder = temp_folder("nul");
+        let repo = Repository::init(&folder).unwrap();
+        fs::write(folder.join("data.c"), b"int a;\n\0\nint b;\n").unwrap();
+        commit_all(&repo, "Ada", "first");
+        fs::write(folder.join("data.c"), b"int a;\n\0\nint b;\nint c;\n").unwrap();
+
+        let stats = scan(&folder).unwrap();
+        let contributors = stats.contributors.expect("inside a git repository");
+        assert_eq!(contributors.get("Ada"), Some(&Tally { lines: 3, files: 1 }));
+        assert_eq!(
+            contributors.get(NOT_COMMITTED),
+            Some(&Tally { lines: 1, files: 1 })
+        );
+
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Linux file names are bytes; macOS and Windows require Unicode names.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_name_that_is_not_utf8_is_counted() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let folder = temp_folder("latin1-name");
+        let repo = Repository::init(&folder).unwrap();
+        fs::write(
+            folder.join(OsStr::from_bytes(b"caf\xe9.rs")),
+            "fn main() {}\n",
+        )
+        .unwrap();
+        commit_all(&repo, "Ada", "first");
+
+        let stats = scan(&folder).unwrap();
+        let contributors = stats.contributors.expect("inside a git repository");
+        assert_eq!(contributors.get("Ada"), Some(&Tally { lines: 1, files: 1 }));
+
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
     fn a_repository_with_no_commits_is_all_uncommitted() {
         let folder = temp_folder("unborn");
         Repository::init(&folder).unwrap();
         fs::write(folder.join("main.py"), "print(1)\nprint(2)\n").unwrap();
 
-        let blamer = Blamer::open(&folder).unwrap().expect("a git repository");
-        let by_author = blamer
-            .blame(Path::new("main.py"), b"print(1)\nprint(2)\n")
-            .unwrap();
-        assert_eq!(by_author.get(NOT_COMMITTED), Some(&2));
-        assert_eq!(by_author.len(), 1);
+        let stats = scan(&folder).unwrap();
+        let contributors = stats.contributors.expect("inside a git repository");
+        assert_eq!(
+            contributors.get(NOT_COMMITTED),
+            Some(&Tally { lines: 2, files: 1 })
+        );
+        assert_eq!(contributors.len(), 1);
+
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_folder_outside_the_working_folder_is_not_a_repository() {
+        // `git init --separate-git-dir`: the git directory and the working
+        // folder are in different places.
+        let folder = temp_folder("separate");
+        let git_dir = folder.join("git-dir");
+        let work = folder.join("work");
+        fs::create_dir_all(&work).unwrap();
+        Repository::init_opts(
+            &git_dir,
+            RepositoryInitOptions::new()
+                .workdir_path(&work)
+                .no_dotgit_dir(true),
+        )
+        .unwrap();
+        fs::write(git_dir.join("notes.py"), "x = 1\n").unwrap();
+
+        let stats = scan(&git_dir).unwrap();
+        assert!(stats.contributors.is_none());
+        assert_eq!(
+            stats.languages.get("Python"),
+            Some(&Tally { lines: 1, files: 1 })
+        );
 
         fs::remove_dir_all(&folder).unwrap();
     }

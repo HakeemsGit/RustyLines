@@ -2,7 +2,7 @@
 
 use std::io;
 
-use ratatui::crossterm::event::{self, KeyCode};
+use ratatui::crossterm::event::{self, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -19,7 +19,9 @@ const MIN_HEIGHT: u16 = 24;
 /// Shows `stats` until the user quits, then puts the terminal back as it was.
 pub fn run(stats: Stats, theme: Theme) -> io::Result<()> {
     let mut app = App::new(stats, theme.palette());
-    let mut terminal = ratatui::try_init()?;
+    // Starting can fail after raw mode is on (entering the alternate screen),
+    // so put the terminal back before reporting the error.
+    let mut terminal = ratatui::try_init().inspect_err(|_| ratatui::restore())?;
     let result = app.run(&mut terminal);
     let restored = ratatui::try_restore();
     result.and(restored)
@@ -64,16 +66,35 @@ impl App {
         loop {
             terminal.draw(|frame| self.render(frame))?;
             if let Some(key) = event::read()?.as_key_press_event() {
-                match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
-                    KeyCode::Down | KeyCode::Char('j') => self.step(Step::Next),
-                    KeyCode::Up | KeyCode::Char('k') => self.step(Step::Previous),
-                    KeyCode::Tab => self.switch_focus(),
-                    KeyCode::Char('v') => self.showing_details = !self.showing_details,
-                    _ => {}
+                if self.handle(key) == Handled::Quit {
+                    return Ok(());
                 }
             }
         }
+    }
+
+    /// Acts on one key press. Raw mode turns Ctrl+C into a key press, so it
+    /// quits here like q; other keys held with Ctrl or Alt do nothing.
+    fn handle(&mut self, key: KeyEvent) -> Handled {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            return if key.code == KeyCode::Char('c') {
+                Handled::Quit
+            } else {
+                Handled::Continue
+            };
+        }
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            return Handled::Continue;
+        }
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => return Handled::Quit,
+            KeyCode::Down | KeyCode::Char('j') => self.step(Step::Next),
+            KeyCode::Up | KeyCode::Char('k') => self.step(Step::Previous),
+            KeyCode::Tab => self.switch_focus(),
+            KeyCode::Char('v') => self.showing_details = !self.showing_details,
+            _ => {}
+        }
+        Handled::Continue
     }
 
     /// Moves the selection in the focused table, wrapping at either end.
@@ -279,6 +300,12 @@ impl App {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Handled {
+    Continue,
+    Quit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
     Next,
     Previous,
@@ -318,7 +345,9 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
-    use super::{App, Focus, Step, thousands};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    use super::{App, Focus, Handled, Step, thousands};
     use crate::scan::{Stats, Tally};
     use crate::themes::Theme;
 
@@ -436,6 +465,52 @@ mod tests {
 
         let rows = screen(&mut app, 60, 20);
         assert!(shows(&rows, "at least 80x24"));
+    }
+
+    #[test]
+    fn q_esc_and_ctrl_c_quit_and_other_chords_do_nothing() {
+        let stats = Stats {
+            languages: HashMap::from([("Rust", tally(2)), ("Go", tally(1))]),
+            contributors: None,
+        };
+        let mut app = App::new(stats, Theme::Zinc.palette());
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+
+        assert_eq!(
+            app.handle(key(KeyCode::Char('q'), KeyModifiers::NONE)),
+            Handled::Quit
+        );
+        assert_eq!(
+            app.handle(key(KeyCode::Esc, KeyModifiers::NONE)),
+            Handled::Quit
+        );
+        assert_eq!(
+            app.handle(key(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Handled::Quit
+        );
+        assert_eq!(
+            app.handle(key(KeyCode::Char('c'), KeyModifiers::NONE)),
+            Handled::Continue
+        );
+
+        assert_eq!(
+            app.handle(key(KeyCode::Char('q'), KeyModifiers::ALT)),
+            Handled::Continue
+        );
+        assert_eq!(
+            app.handle(key(KeyCode::Char('j'), KeyModifiers::CONTROL)),
+            Handled::Continue
+        );
+        assert_eq!(
+            app.language_state.selected(),
+            Some(0),
+            "a chord does not move"
+        );
+        assert_eq!(
+            app.handle(key(KeyCode::Char('j'), KeyModifiers::NONE)),
+            Handled::Continue
+        );
+        assert_eq!(app.language_state.selected(), Some(1));
     }
 
     #[test]

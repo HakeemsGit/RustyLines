@@ -9,9 +9,10 @@ interactive terminal view.
 - **By contributor:** inside a git repository, every line is credited to whoever
   last changed it (git blame). Lines you have changed but not committed show as
   "Not committed yet", so the two tables always add up to the same total.
-- **Skips what you skip:** anything your `.gitignore` lists (`node_modules`,
-  `target`, build output) and hidden files and folders are left out, even when
-  the folder is not a git repository.
+- **Counts what git counts:** inside a git repository, git decides: every
+  file it tracks, plus new files it doesn't ignore, so `node_modules`, `target`
+  and build output stay out. Outside a repository, hidden files and anything a
+  `.gitignore` lists are skipped, the way ripgrep skips them.
 - **Any text:** lines are counted from the bytes on disk, so files that are not
   UTF-8 are counted too.
 
@@ -20,8 +21,9 @@ interactive terminal view.
 Download the file for your system from the
 [latest release](https://github.com/HakeemsGit/RustyLines/releases/latest),
 unpack it, and put `rustylines` (or `rustylines.exe`) somewhere on your `PATH`.
-Builds are made for Linux (x86-64 and ARM), macOS (Apple silicon and Intel) and
-Windows (x86-64). `SHA256SUMS` lists each file's checksum.
+Builds are made for Linux (x86-64 and ARM; static, so they run on any
+distribution), macOS (Apple silicon and Intel) and Windows (x86-64).
+`SHA256SUMS` lists each file's checksum.
 
 Or build it with Rust 1.88 or newer:
 
@@ -43,7 +45,7 @@ rustylines --help
 | Up / Down (or k / j) | Move through the focused table |
 | Tab | Switch between the two tables |
 | v | Show or hide details for the selected row |
-| q or Esc | Quit |
+| q, Esc or Ctrl+C | Quit |
 
 The view needs a terminal at least 80 columns wide and 24 rows tall.
 
@@ -52,6 +54,8 @@ The view needs a terminal at least 80 columns wide and 24 rows tall.
 - Languages are recognized by file extension; the list is in
   [`src/languages.rs`](src/languages.rs). Files with other extensions are not
   counted.
+- Submodules are separate repositories and are not counted; run RustyLines
+  inside one to count it.
 - Blaming every file takes a while on very large repositories.
 
 ## License

@@ -25,44 +25,52 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Linux builds are static (musl), so one file runs on any
+        # distribution, old or new. Every build runs on a machine of its own
+        # kind, so each one is run once before it is packaged. Arm Linux and
+        # Intel macOS have no -latest label, so those two name a version.
         include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-22.04
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-22.04-arm
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-26.04-arm
           - target: aarch64-apple-darwin
             os: macos-latest
           - target: x86_64-apple-darwin
-            os: macos-15-intel
+            os: macos-26-intel
           - target: x86_64-pc-windows-msvc
             os: windows-latest
     runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: cargo build --release --locked
+      - name: Install the musl C compiler (libgit2 is C)
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends musl-tools
+      - run: rustup target add "$TARGET"
+        shell: bash
+      - run: cargo build --release --locked --target "$TARGET"
+        shell: bash
       - name: Package
         if: runner.os != 'Windows'
         shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
         run: |
-          ./target/release/rustylines --version
+          "target/$TARGET/release/rustylines" --version
           name="rustylines-${VERSION}-${TARGET}"
           mkdir "$name"
-          cp target/release/rustylines README.md LICENSE "$name/"
+          cp "target/$TARGET/release/rustylines" README.md LICENSE "$name/"
           tar -czf "$name.tar.gz" "$name"
       - name: Package
         if: runner.os == 'Windows'
         shell: pwsh
-        env:
-          TARGET: ${{ matrix.target }}
         run: |
-          ./target/release/rustylines.exe --version
+          & "target/$env:TARGET/release/rustylines.exe" --version
           $name = "rustylines-$env:VERSION-$env:TARGET"
           New-Item -ItemType Directory $name | Out-Null
-          Copy-Item target/release/rustylines.exe, README.md, LICENSE $name
+          Copy-Item "target/$env:TARGET/release/rustylines.exe", README.md, LICENSE $name
           Compress-Archive -Path $name -DestinationPath "$name.zip"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
