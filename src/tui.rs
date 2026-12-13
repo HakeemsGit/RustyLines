@@ -65,10 +65,10 @@ impl App {
     fn run(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
         loop {
             terminal.draw(|frame| self.render(frame))?;
-            if let Some(key) = event::read()?.as_key_press_event() {
-                if self.handle(key) == Handled::Quit {
-                    return Ok(());
-                }
+            if let Some(key) = event::read()?.as_key_press_event()
+                && self.handle(key) == Handled::Quit
+            {
+                return Ok(());
             }
         }
     }
