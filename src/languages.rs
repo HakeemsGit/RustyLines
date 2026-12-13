@@ -1,47 +1,71 @@
-use lazy_static::lazy_static;
-use std::collections::HashMap;
+//! Which language a file is written in, from its extension.
 
-lazy_static! {
-    static ref EXTENSIONS: HashMap<&'static str, &'static str> = {
-        let mut m = HashMap::new();
-        m.insert("rs", "Rust");
-        m.insert("go", "Go");
-        m.insert("js", "JavaScript");
-        m.insert("py", "Python");
-        m.insert("java", "Java");
-        m.insert("c", "C");
-        m.insert("cpp", "C++");
-        m.insert("h", "C/C++ Header");
-        m.insert("hpp", "C++ Header");
-        m.insert("cs", "C#");
-        m.insert("html", "HTML");
-        m.insert("css", "CSS");
-        m.insert("md", "Markdown");
-        m.insert("json", "JSON");
-        m.insert("yml", "YAML");
-        m.insert("yaml", "YAML");
-        m.insert("xml", "XML");
-        m.insert("sh", "Shell Script");
-        m.insert("bat", "Batch Script");
-        m.insert("ps1", "PowerShell Script");
-        m.insert("sql", "SQL");
-        m.insert("rb", "Ruby");
-        m.insert("php", "PHP");
-        m.insert("swift", "Swift");
-        m.insert("kt", "Kotlin");
-        m.insert("ts", "TypeScript");
-        m.insert("scala", "Scala");
-        m.insert("lua", "Lua");
-        m.insert("pl", "Perl");
-        m.insert("r", "R");
-        m.insert("dart", "Dart");
-        m.insert("erl", "Erlang");
-        m.insert("ex", "Elixir");
-        m.insert("hs", "Haskell");
-        m
+/// Returns the language for a file extension, or `None` when RustyLines does
+/// not count files with that extension.
+pub fn language_for_extension(extension: &str) -> Option<&'static str> {
+    let language = match extension {
+        "rs" => "Rust",
+        "go" => "Go",
+        "js" | "mjs" | "cjs" => "JavaScript",
+        "jsx" => "JSX",
+        "ts" | "mts" | "cts" => "TypeScript",
+        "tsx" => "TSX",
+        "py" => "Python",
+        "java" => "Java",
+        "c" => "C",
+        "cpp" | "cc" | "cxx" => "C++",
+        "h" => "C/C++ Header",
+        "hpp" | "hh" | "hxx" => "C++ Header",
+        "cs" => "C#",
+        "html" => "HTML",
+        "css" => "CSS",
+        "scss" => "SCSS",
+        "vue" => "Vue",
+        "svelte" => "Svelte",
+        "md" => "Markdown",
+        "json" => "JSON",
+        "yml" | "yaml" => "YAML",
+        "toml" => "TOML",
+        "xml" => "XML",
+        "sh" => "Shell Script",
+        "bat" => "Batch Script",
+        "ps1" => "PowerShell Script",
+        "sql" => "SQL",
+        "rb" => "Ruby",
+        "php" => "PHP",
+        "swift" => "Swift",
+        "kt" | "kts" => "Kotlin",
+        "scala" => "Scala",
+        "lua" => "Lua",
+        "pl" => "Perl",
+        "r" | "R" => "R",
+        "dart" => "Dart",
+        "erl" => "Erlang",
+        "ex" | "exs" => "Elixir",
+        "hs" => "Haskell",
+        "zig" => "Zig",
+        "nix" => "Nix",
+        _ => return None,
     };
+    Some(language)
 }
 
-pub fn get_language_name(extension: &str) -> Option<String> {
-    EXTENSIONS.get(extension).map(|&s| s.to_string())
+#[cfg(test)]
+mod tests {
+    use super::language_for_extension;
+
+    #[test]
+    fn known_extensions_map_to_their_language() {
+        assert_eq!(language_for_extension("rs"), Some("Rust"));
+        assert_eq!(language_for_extension("tsx"), Some("TSX"));
+        assert_eq!(language_for_extension("yaml"), Some("YAML"));
+        assert_eq!(language_for_extension("yml"), Some("YAML"));
+    }
+
+    #[test]
+    fn unknown_extensions_are_not_counted() {
+        assert_eq!(language_for_extension("png"), None);
+        assert_eq!(language_for_extension("lock"), None);
+        assert_eq!(language_for_extension(""), None);
+    }
 }
