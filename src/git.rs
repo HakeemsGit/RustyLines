@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::error::Error;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 
 use git2::{ErrorCode, Oid, Repository};
 
@@ -76,7 +76,9 @@ impl Blamer {
             return Ok(by_author);
         }
 
-        let blame = self.repo.blame_file(path, None)?.blame_buffer(contents)?;
+        // Blame the last commit, then lay the file as it is on disk over it.
+        let committed = self.repo.blame_file(path, None)?;
+        let blame = committed.blame_buffer(contents)?;
         for hunk in blame.iter() {
             let author = if hunk.final_commit_id().is_zero() {
                 NOT_COMMITTED.to_string()
