@@ -1,10 +1,10 @@
 //! Who last changed each line, from git blame.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::path::{Component, Path};
 
-use git2::{ErrorCode, Oid, Repository};
+use git2::{DiffLineType, DiffOptions, ErrorCode, Oid, Repository};
 
 use crate::scan::count_lines;
 
@@ -76,21 +76,73 @@ impl Blamer {
             return Ok(by_author);
         }
 
-        // Blame the last commit, then lay the file as it is on disk over it.
-        let committed = self.repo.blame_file(path, None)?;
-        let blame = committed.blame_buffer(contents)?;
-        for hunk in blame.iter() {
-            let author = if hunk.final_commit_id().is_zero() {
+        // Blame the file as committed, then walk the file on disk: a line the
+        // diff marks as added is not committed yet, and every other line is
+        // the next unchanged committed line, in order. (libgit2's
+        // blame_buffer does this itself, but credits some unchanged lines to
+        // the working copy.)
+        let blame = self.repo.blame_file(path, None)?;
+        let changes = self.uncommitted_changes(path)?;
+        let committed_lines: usize = blame.iter().map(|hunk| hunk.lines_in_hunk()).sum();
+        let mut unchanged = (1..=committed_lines).filter(|line| !changes.deleted.contains(line));
+        for line in 1..=count_lines(contents) {
+            let author = if changes.added.contains(&line) {
                 NOT_COMMITTED.to_string()
             } else {
+                let committed_line = unchanged
+                    .next()
+                    .ok_or("git blame and git diff disagree about this file's lines")?;
+                let hunk = blame
+                    .get_line(committed_line)
+                    .ok_or("git blame has no author for a committed line")?;
                 hunk.final_signature().map_or_else(
                     || "Unknown".to_string(),
                     |signature| String::from_utf8_lossy(signature.name_bytes()).into_owned(),
                 )
             };
-            *by_author.entry(author).or_default() += hunk.lines_in_hunk();
+            *by_author.entry(author).or_default() += 1;
         }
         Ok(by_author)
+    }
+
+    /// The lines that differ between the last commit and the file on disk.
+    /// The file on disk goes through the repository's own filters first (line
+    /// endings, for one), as `git diff` does.
+    fn uncommitted_changes(&self, path: &Path) -> Result<Changes, Box<dyn Error>> {
+        let tree = self
+            .head_tree
+            .map(|id| self.repo.find_tree(id))
+            .transpose()?;
+        let mut options = DiffOptions::new();
+        options
+            .pathspec(path)
+            .disable_pathspec_match(true)
+            .context_lines(0)
+            .force_text(true);
+        let diff = self
+            .repo
+            .diff_tree_to_workdir(tree.as_ref(), Some(&mut options))?;
+
+        let mut added = HashSet::new();
+        let mut deleted = HashSet::new();
+        diff.foreach(
+            &mut |_, _| true,
+            None,
+            None,
+            Some(&mut |_, _, line| {
+                match (line.origin_value(), line.new_lineno(), line.old_lineno()) {
+                    (DiffLineType::Addition, Some(new), _) => {
+                        added.insert(new as usize);
+                    }
+                    (DiffLineType::Deletion, _, Some(old)) => {
+                        deleted.insert(old as usize);
+                    }
+                    _ => {}
+                }
+                true
+            }),
+        )?;
+        Ok(Changes { added, deleted })
     }
 
     /// Whether the file at this repository path is in the current commit.
@@ -104,6 +156,14 @@ impl Blamer {
             Err(err) => Err(err),
         }
     }
+}
+
+/// How one file on disk differs from its last commit, by line number.
+struct Changes {
+    /// Lines of the file on disk that are not in the commit.
+    added: HashSet<usize>,
+    /// Lines of the committed file that are gone from the file on disk.
+    deleted: HashSet<usize>,
 }
 
 /// Writes a relative path the way git stores it: `/` between parts, on every
@@ -230,6 +290,55 @@ mod tests {
         let contributors = stats.contributors.expect("inside a git repository");
         assert_eq!(contributors.get("Ada"), Some(&Tally { lines: 1, files: 1 }));
         assert_eq!(contributors.get(NOT_COMMITTED), None);
+
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn deleted_lines_do_not_shift_credit_to_the_wrong_author() {
+        let folder = temp_folder("deleted");
+        let repo = Repository::init(&folder).unwrap();
+        fs::write(folder.join("a.py"), "a1\na2\n").unwrap();
+        commit_all(&repo, "Ada", "first");
+        fs::write(folder.join("a.py"), "a1\na2\ng1\ng2\ng3\n").unwrap();
+        commit_all(&repo, "Grace", "second");
+
+        // Delete Ada's first line and Grace's middle line.
+        fs::write(folder.join("a.py"), "a2\ng1\ng3\n").unwrap();
+
+        let stats = scan(&folder).unwrap();
+        let contributors = stats.contributors.expect("inside a git repository");
+        assert_eq!(contributors.get("Ada"), Some(&Tally { lines: 1, files: 1 }));
+        assert_eq!(
+            contributors.get("Grace"),
+            Some(&Tally { lines: 2, files: 1 })
+        );
+        assert_eq!(contributors.get(NOT_COMMITTED), None);
+
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn windows_line_endings_on_disk_are_not_changes() {
+        let folder = temp_folder("crlf");
+        let repo = Repository::init(&folder).unwrap();
+        repo.config()
+            .unwrap()
+            .set_bool("core.autocrlf", true)
+            .unwrap();
+        fs::write(folder.join("app.js"), "a\nb\nc\n").unwrap();
+        commit_all(&repo, "Ada", "first");
+
+        // Checked out with CRLF line endings, and one line changed.
+        fs::write(folder.join("app.js"), "a\r\nB\r\nc\r\n").unwrap();
+
+        let stats = scan(&folder).unwrap();
+        let contributors = stats.contributors.expect("inside a git repository");
+        assert_eq!(contributors.get("Ada"), Some(&Tally { lines: 2, files: 1 }));
+        assert_eq!(
+            contributors.get(NOT_COMMITTED),
+            Some(&Tally { lines: 1, files: 1 })
+        );
 
         fs::remove_dir_all(&folder).unwrap();
     }
